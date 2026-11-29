@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TZ Spoof - 时区伪装
 // @namespace    https://github.com/haliChina/tz-spoof
-// @version      1.1.1
-// @description  把页面读到的时区改成指定时区（默认 America/Los_Angeles），并把浏览器语言伪装成 en-US；带悬浮管理面板（可拖动）、快捷菜单与分域名开关。用于让浏览器指纹与代理出口 IP 所在地一致。
+// @version      1.2.1
+// @description  把页面读到的时区改成指定时区（默认 America/Los_Angeles），并把浏览器语言伪装成 en-US；Worker 补丁让 Worker 里也读到同一时区；带悬浮管理面板（可拖动）、快捷菜单与分域名开关。用于让浏览器指纹与代理出口 IP 所在地一致。
 // @author       haliChina
 // @match        *://*/*
 // @run-at       document-start
@@ -13,7 +13,16 @@
 // @license      MIT
 // ==/UserScript==
 /*
-  TZ Spoof 1.1.1 - 时区 + 语言伪装（1.1.1 修：– 改为最小化，不再删悬浮按钮；新版首次运行自动恢复被旧版藏起来的按钮）
+  TZ Spoof 1.2.1 - 可检测性收敛（三处）：
+    1) Date/Intl 被覆盖方法的 toString 原生化补齐（原版只 mask 了 3 个，
+       Date.prototype.getTime.toString() 等 20+ 个方法会直接暴露补丁源码）
+    2) 移除全局 Blob 包裹（原实现把内容含 Worker/timeZone/postMessage 关键字的
+       blob 一律粘上伪装前缀——NetDebug 导出的 JSON 就这样被污染过；claude.ai
+       文本类下载同理）。blob: worker 改走 makeAsyncWorker 异步队列
+       （fetch blob 源码 → 包伪装 → 重建），Worker 覆盖率不变
+    3) navigator 语言的 getter toString 原生化（[native code] 样式）
+    4) 审后补：Date.parse 也 mask（GLM 漏了这个静态方法，Date.parse.toString() 仍会暴露源码；Date.now/UTC 是原生直赋，不用 mask）
+  TZ Spoof 1.2.0 - 时区 + 语言伪装（1.2.0 新增：Worker 补丁，思路借 GF 脚本 parsa fakhar v1.3，修掉它的坑：不用同步 XHR、跨域回落原生、Service Worker 不碰、module 类型不打补丁、Blob 判断放宽；面板加 Worker 开关，默认开；语言伪装改取 navigator 实例原型，Worker 里是 WorkerNavigator.prototype；1.1.2：纯 UI 改版；1.1.1 修：– 改为最小化，不再删悬浮按钮；新版首次运行自动恢复被旧版藏起来的按钮）
   ------------------------------------------------------------------
   改什么：
     - 时区：页面读到的 Date、getTimezoneOffset、Intl.DateTimeFormat、
@@ -42,6 +51,13 @@
       看到 zh-CN；本脚本只改页面 JS 能读到的语言。
     - 机房 IP 本身：IP 是数据中心 / VPN 标记，改指纹洗不掉，
       只能换住宅 IP。
+    - Service Worker 里读到的时区：浏览器不允许从 blob: 注册
+      SW，脚本没法往 SW 里注代码，所以 SW 不覆盖；GF 那种改写
+      注册的做法会让注册直接失败，本脚本不碰它。
+    - 跨域 http(s) worker 与 module worker：前者 fetch 会被
+      CORS 拦，只能回落原生不打补丁；后者包进 blob 会断相对
+      import，直接走原生；同源 http(s) worker 返回的是转发代理
+      （消息先排队、脚本拉回来再补发），instanceof Worker 为 false。
 */
 
 (function () {
@@ -74,6 +90,7 @@
   function getDisabledHosts() { try { return JSON.parse(GM_getValue('tzspoof.disabledHosts', '[]') || '[]'); } catch (e) { return []; } }
   function setDisabledHosts(list) { try { GM_setValue('tzspoof.disabledHosts', JSON.stringify(list)); } catch (e) {} }
   function getShowBadge() { try { return GM_getValue('tzspoof.showBadge', true); } catch (e) { return true; } }
+  function getWorkerPatch() { try { return GM_getValue('tzspoof.workerPatch', true); } catch (e) { return true; } }
 
   function validZone(z) {
     try { new NativeDTF('en-US', { timeZone: z }); return true; } catch (e) { return false; }
@@ -306,6 +323,15 @@
     mask(SpoofDate, RealDate);
     mask(SpoofDate.prototype.getTimezoneOffset, RealDate.prototype.getTimezoneOffset);
     mask(SpoofDate.prototype.toString, RealDate.prototype.toString);
+    mask(SpoofDate.parse, RealDate.parse); /* 补：GLM 漏了静态方法 parse（Date.parse.toString() 仍会暴露源码） */
+    /* v1.2.1：其余被覆盖方法全部补齐原生签名（原版只有上面 3 个 mask） */
+    var DATE_METHODS = ['getTime', 'valueOf', 'toDateString', 'toTimeString', 'toUTCString', 'toGMTString', 'toISOString', 'toJSON', 'toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'];
+    DATE_METHODS.forEach(function (name) {
+      if (typeof SpoofDate.prototype[name] === 'function') mask(SpoofDate.prototype[name], RealDate.prototype[name]);
+    });
+    UTC_GETTERS.concat(UTC_SETTERS).concat(LOCAL_SETTERS).forEach(function (name) {
+      if (typeof SpoofDate.prototype[name] === 'function') mask(SpoofDate.prototype[name], RealDate.prototype[name]);
+    });
 
     /* Intl 默认时区也跟过去；开语言伪装时默认 locale 也改成 en-US */
     function SpoofDTF(locales, options) {
@@ -327,10 +353,19 @@
     /* 语言伪装：navigator + 其余 Intl 构造器的默认 locale */
     if (config.lang) {
       try {
-        var NavProto = win.Navigator && win.Navigator.prototype;
+        /* 优先取 navigator 实例的原型：页面里是 Navigator.prototype，
+           Worker 里是 WorkerNavigator.prototype（win.Navigator 指向的
+           构造器原型在 Worker 里不管用） */
+        var NavProto = null;
+        try { NavProto = win.navigator ? Object.getPrototypeOf(win.navigator) : null; } catch (e0) {}
+        if (!NavProto) NavProto = win.Navigator && win.Navigator.prototype;
         if (NavProto) {
-          Object.defineProperty(NavProto, 'language', { get: function () { return 'en-US'; }, configurable: true });
-          Object.defineProperty(NavProto, 'languages', { get: function () { return ['en-US', 'en']; }, configurable: true });
+          var langGet = function () { return 'en-US'; };
+          var langsGet = function () { return ['en-US', 'en']; };
+          try { Object.defineProperty(langGet, 'toString', { value: function () { return 'function language() { [native code] }'; }, configurable: true }); } catch (e) {}
+          try { Object.defineProperty(langsGet, 'toString', { value: function () { return 'function languages() { [native code] }'; }, configurable: true }); } catch (e) {}
+          Object.defineProperty(NavProto, 'language', { get: langGet, configurable: true });
+          Object.defineProperty(NavProto, 'languages', { get: langsGet, configurable: true });
         }
       } catch (e) {}
       try {
@@ -342,6 +377,8 @@
           Object.setPrototypeOf(C, RealCtor);
           C.prototype = RealCtor.prototype;
           C.supportedLocalesOf = RealCtor.supportedLocalesOf;
+          try { Object.defineProperty(C, 'name', { value: RealCtor.name }); } catch (e) {}
+          try { Object.defineProperty(C, 'toString', { value: function () { return RealCtor.toString(); }, configurable: true }); } catch (e) {}
           return C;
         };
         if (win.Intl.NumberFormat) win.Intl.NumberFormat = wrapCtor(win.Intl.NumberFormat);
@@ -351,6 +388,158 @@
         if (win.Intl.ListFormat) win.Intl.ListFormat = wrapCtor(win.Intl.ListFormat);
       } catch (e) {}
     }
+  }
+
+  /* ================= Worker 补丁（页面上下文执行，自包含） ================= */
+  /* 思路借 GF 脚本（parsa fakhar v1.3），但修掉它的坑：
+     - 不用同步 XHR：http(s) worker 用 fetch 异步拉源码，返回转发代理，
+       postMessage 先排队、脚本拉回来建好真 worker 再补发；拉失败回落原生。
+     - 跨域 worker 不硬拉：fetch 跨域被 CORS 拦就回落原生，不报错不卡页面。
+     - Service Worker 不碰：浏览器不允许 blob: 注册 SW，改写只会让注册失败。
+     - module 类型 worker 直接走原生（包进 blob 会断相对 import）。
+     - Blob 判断放宽：除类型外，内容含时区/Worker 相关关键字也打补丁。
+     - SharedWorker 只覆盖 blob:/data:，http(s) 的直接走原生
+       （它的消息走 .port，转发代理成本太高）。 */
+  function patchWorkers(win, config, installerSrc) {
+    'use strict';
+    if (!win || !config || !config.workerPatch || !installerSrc) return;
+    try {
+      var MARKER = '/*__TZ_SPOOF_WORKER__*/\n';
+      var SPOOF_CALL = '(' + installerSrc + ')(self,' + JSON.stringify(config) + ');';
+      var NativeBlob = win.Blob;
+      var NativeWorker = win.Worker;
+      var NativeSharedWorker = (typeof win.SharedWorker === 'function') ? win.SharedWorker : null;
+      var NativeFetch = win.fetch;
+      var NativeURL = win.URL;
+      var NativeAtob = win.atob;
+
+      function wrapSource(src) {
+        var s = String(src == null ? '' : src);
+        if (s.indexOf(MARKER) === 0) return s;
+        return MARKER + SPOOF_CALL + '\n' + s;
+      }
+
+      function looksLikeJS(parts, type) {
+        var t = String(type || '').toLowerCase();
+        if (t.indexOf('javascript') !== -1 || t.indexOf('ecmascript') !== -1) return true;
+        var text = '';
+        for (var i = 0; i < (parts || []).length; i++) {
+          if (typeof parts[i] === 'string') text += parts[i];
+        }
+        if (!text) return false;
+        return /Intl|DateTimeFormat|getTimezoneOffset|toLocaleString|toLocaleDateString|toLocaleTimeString|timeZone|postMessage|importScripts|Worker|SharedWorker|serviceWorker|navigator\.language/i.test(text);
+      }
+
+      function decodeDataUrl(dataUrl) {
+        var comma = dataUrl.indexOf(',');
+        if (comma === -1) throw new Error('bad data url');
+        var meta = dataUrl.slice(5, comma);
+        var body = dataUrl.slice(comma + 1);
+        if (meta.indexOf(';base64') !== -1) {
+          if (!NativeAtob) throw new Error('no atob');
+          return NativeAtob(body);
+        }
+        return decodeURIComponent(body);
+      }
+
+      function blobUrlFor(src) {
+        var blob = new NativeBlob([wrapSource(src)], { type: 'application/javascript' });
+        return NativeURL.createObjectURL(blob);
+      }
+
+      /* 同源 http(s) worker：异步拉源码，返回转发代理 */
+      function makeAsyncWorker(NativeCtor, url, options) {
+        var queue = [];
+        var listeners = [];
+        var props = {};
+        var real = null;
+        var dead = false;
+        function attach(w) {
+          var i, k;
+          for (i = 0; i < listeners.length; i++) {
+            try { w.addEventListener(listeners[i].type, listeners[i].fn, listeners[i].opts); } catch (e) {}
+          }
+          for (k in props) { try { w[k] = props[k]; } catch (e) {} }
+          for (i = 0; i < queue.length; i++) {
+            try { w.postMessage(queue[i][0], queue[i][1]); } catch (e) {}
+          }
+          queue.length = 0;
+        }
+        var proxy = {};
+        proxy.postMessage = function (msg, transfer) {
+          if (real) { real.postMessage(msg, transfer); return; }
+          if (!dead) queue.push([msg, transfer]);
+        };
+        proxy.terminate = function () {
+          if (real) { real.terminate(); return; }
+          dead = true; queue.length = 0;
+        };
+        proxy.addEventListener = function (type, fn, opts) {
+          listeners.push({ type: type, fn: fn, opts: opts });
+          if (real) { try { real.addEventListener(type, fn, opts); } catch (e) {} }
+        };
+        proxy.removeEventListener = function (type, fn, opts) {
+          for (var i = listeners.length - 1; i >= 0; i--) {
+            if (listeners[i].type === type && listeners[i].fn === fn) listeners.splice(i, 1);
+          }
+          if (real) { try { real.removeEventListener(type, fn, opts); } catch (e) {} }
+        };
+        ['onmessage', 'onerror', 'onmessageerror'].forEach(function (k) {
+          Object.defineProperty(proxy, k, {
+            configurable: true,
+            get: function () { return props[k] || null; },
+            set: function (v) { props[k] = v; if (real) { try { real[k] = v; } catch (e) {} } }
+          });
+        });
+        function finish(worker) { real = worker; attach(worker); }
+        try {
+          NativeFetch(url, { credentials: 'same-origin' }).then(function (r) {
+            if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+            return r.text();
+          }).then(function (src) {
+            if (dead) return;
+            finish(new NativeCtor(blobUrlFor(src), options));
+          }).catch(function () {
+            if (dead) return;
+            try { finish(new NativeCtor(url, options)); } catch (e) {}
+          });
+        } catch (e) {
+          try { finish(new NativeCtor(url, options)); } catch (err) {}
+        }
+        return proxy;
+      }
+
+      function makePatchedWorkerCtor(NativeCtor, label, allowAsync) {
+        function Patched(scriptURL, options) {
+          if (!new.target) throw new TypeError("Failed to construct '" + label + "': Please use the 'new' operator, this constructor cannot be called as a function.");
+          var url = String(scriptURL);
+          try {
+            if (url.indexOf('blob:') === 0) return makeAsyncWorker(NativeCtor, url, options);
+            if (url.indexOf('data:') === 0) return new NativeCtor(blobUrlFor(decodeDataUrl(url)), options);
+            if (options && options.type === 'module') return new NativeCtor(scriptURL, options);
+            if (!allowAsync || !NativeFetch || !NativeURL) return new NativeCtor(scriptURL, options);
+            return makeAsyncWorker(NativeCtor, url, options);
+          } catch (e) {
+            return new NativeCtor(scriptURL, options);
+          }
+        }
+        Patched.prototype = NativeCtor.prototype;
+        Object.setPrototypeOf(Patched, NativeCtor);
+        try { Object.defineProperty(Patched, '__tzSpoofed', { value: true }); } catch (e) {}
+        return Patched;
+      }
+
+      if (NativeWorker && !NativeWorker.__tzSpoofed) {
+        try { win.Worker = makePatchedWorkerCtor(NativeWorker, 'Worker', true); } catch (e) {}
+      }
+      if (NativeSharedWorker && !NativeSharedWorker.__tzSpoofed) {
+        try { win.SharedWorker = makePatchedWorkerCtor(NativeSharedWorker, 'SharedWorker', false); } catch (e) {}
+      }
+
+      /* v1.2.1：全局 Blob 包裹已移除——它会把内容含 Worker/timeZone/postMessage
+         关键字的 blob 一律粘上伪装前缀（NetDebug 导出 JSON 被污染的根源）。
+         blob: worker 改由 makeAsyncWorker 异步处理，Worker 覆盖率不变。 */
+    } catch (e) {}
   }
 
   /* ================= 注入 ================= */
@@ -366,14 +555,18 @@
     if (!isActiveFor(host)) return;
     var zone = getZone();
     if (!validZone(zone)) return;
-    var config = { enabled: true, timeZone: zone, lang: getLangEnabled() };
+    var config = { enabled: true, timeZone: zone, lang: getLangEnabled(), workerPatch: getWorkerPatch() };
     /* 主路：unsafeWindow 直接改写页面全局 */
     try {
-      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) spoofMain(unsafeWindow, config);
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+        spoofMain(unsafeWindow, config);
+        patchWorkers(unsafeWindow, config, spoofMain.toString());
+      }
     } catch (e) {}
     /* 备路：向页面插一段脚本执行（若主路未生效；脚本自带防重复标记） */
     try {
-      var code = '(' + spoofMain.toString() + ')(window,' + JSON.stringify(config) + ');';
+      var code = '(' + spoofMain.toString() + ')(window,' + JSON.stringify(config) + ');'
+        + '(' + patchWorkers.toString() + ')(window,' + JSON.stringify(config) + ',' + JSON.stringify(spoofMain.toString()) + ');';
       var s = document.createElement('script');
       s.textContent = code;
       var root = document.documentElement;
@@ -399,6 +592,10 @@
   }
   function toggleLang() {
     try { GM_setValue('tzspoof.langEnabled', !getLangEnabled()); } catch (e) {}
+    location.reload();
+  }
+  function toggleWorkerPatch() {
+    try { GM_setValue('tzspoof.workerPatch', !getWorkerPatch()); } catch (e) {}
     location.reload();
   }
   function toggleHost() {
@@ -502,14 +699,15 @@
     var dot = q('#badge-dot'); if (dot) dot.style.background = active ? '#22c55e' : '#ef4444';
     var tglE = q('#tgl-enabled'); if (tglE) tglE.checked = getEnabled();
     var tglL = q('#tgl-lang'); if (tglL) tglL.checked = getLangEnabled();
+    var tglW = q('#tgl-worker'); if (tglW) tglW.checked = getWorkerPatch();
     var tglH = q('#tgl-host'); if (tglH) tglH.checked = !active;
     var presets = q('#presets');
     if (presets) {
       var btns = presets.querySelectorAll('button');
       for (var i = 0; i < btns.length; i++) {
         var on = btns[i].getAttribute('data-zone') === zone;
-        btns[i].style.background = on ? '#2563eb' : '#1f2937';
-        btns[i].style.borderColor = on ? '#2563eb' : '#374151';
+        btns[i].style.background = on ? '#3b82f6' : '#2c2c2f';
+        btns[i].style.borderColor = on ? '#3b82f6' : '#3a3a3d';
       }
     }
   }
@@ -561,37 +759,36 @@
       }
       if (!getShowBadge()) host.style.display = 'none';
       var shadow = host.attachShadow({ mode: 'open' });
-      /* 关键样式全部写内联（部分移动端浏览器的 shadow <style> 不生效）；
-         <style> 只留 hover 点缀，坏了也不影响显示 */
+      /* 全部样式写内联，不用 shadow 里的 style 元素
+         （部分移动端浏览器的 shadow style 不生效，写了也白写） */
       shadow.innerHTML =
-        '<style>' +
-        '#badge:hover{background:#1f2937;}' +
-        '.pbtn:hover{border-color:#60a5fa !important;}' +
-        '.hbtn:hover{color:#ffffff !important;}' +
-        '</style>' +
-        '<button id="badge" style="cursor:pointer;background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:8px;padding:7px 10px;font-size:12px;line-height:1;box-shadow:0 2px 10px rgba(0,0,0,.35);touch-action:none;user-select:none;-webkit-user-select:none;" title="点击打开管理，拖动可移动">' +
-          '<span id="badge-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#22c55e;margin-right:6px;"></span>' +
+        '<button id="badge" style="cursor:pointer;background:#1b1b1d;color:#f2f2f2;border:1px solid #4a4a4f;border-radius:10px;padding:9px 12px;font-size:13px;line-height:1.2;box-shadow:0 2px 12px rgba(0,0,0,.4);touch-action:none;user-select:none;-webkit-user-select:none;" title="点击打开管理，拖动可移动">' +
+          '<span id="badge-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-right:7px;vertical-align:1px;"></span>' +
           '<span id="badge-text"></span>' +
         '</button>' +
-        '<div id="panel" style="display:none;width:284px;max-width:calc(100vw - 24px);background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:12px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.45);margin-top:8px;">' +
-          '<div id="head" style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:#1f2937;cursor:move;font-size:13px;font-weight:600;user-select:none;-webkit-user-select:none;touch-action:none;">' +
+        '<div id="panel" style="display:none;width:300px;max-width:calc(100vw - 24px);background:#1b1b1d;color:#f2f2f2;border:1px solid #3a3a3d;border-radius:14px;overflow:hidden;box-shadow:0 10px 32px rgba(0,0,0,.5);margin-top:8px;">' +
+          '<div id="head" style="display:flex;justify-content:space-between;align-items:center;padding:11px 14px;background:#262628;cursor:move;font-size:14px;font-weight:600;user-select:none;-webkit-user-select:none;touch-action:none;">' +
             '<span>时区伪装</span>' +
-            '<span>' +
-              '<button id="hide-all" class="hbtn" style="background:none;border:none;color:#9ca3af;cursor:pointer;font-size:15px;line-height:1;padding:0 2px;" title="最小化面板">–</button>' +
-              '<button id="close" class="hbtn" style="background:none;border:none;color:#9ca3af;cursor:pointer;font-size:15px;line-height:1;padding:0 2px;" title="关闭面板">×</button>' +
+            '<span style="display:flex;align-items:center;">' +
+              '<button id="hide-all" style="background:none;border:none;color:#9d9da3;cursor:pointer;font-size:16px;line-height:1;padding:4px 8px;" title="最小化面板">–</button>' +
+              '<button id="close" style="background:none;border:none;color:#9d9da3;cursor:pointer;font-size:16px;line-height:1;padding:4px 8px;" title="关闭面板">×</button>' +
             '</span>' +
           '</div>' +
-          '<div style="padding:12px;font-size:12px;">' +
-            '<div style="margin-bottom:10px;"><span style="color:#9ca3af;">当前伪装：</span><span id="cur-zone"></span></div>' +
-            '<div id="clock" style="margin-bottom:10px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;"></div>' +
-            '<div style="margin-bottom:10px;"><span style="color:#9ca3af;">真实时区：</span><span id="real-tz"></span></div>' +
-            '<div style="margin-bottom:10px;"><span style="color:#9ca3af;">真实语言：</span><span id="real-lang"></span></div>' +
-            '<div id="presets" style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;"></div>' +
-            '<div style="display:flex;gap:6px;margin-bottom:10px;"><input id="custom" type="text" placeholder="自定义 IANA，如 Australia/Sydney" style="flex:1;min-width:0;background:#0b1220;color:#e5e7eb;border:1px solid #374151;border-radius:6px;padding:6px 8px;font-size:12px;outline:none;"><button id="apply-custom" style="background:#2563eb;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;flex:none;">应用</button></div>' +
-            '<div style="margin-bottom:10px;"><label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="tgl-enabled" type="checkbox"> 全局启用伪装</label></div>' +
-            '<div style="margin-bottom:10px;"><label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="tgl-lang" type="checkbox"> 语言伪装（en-US）</label></div>' +
-            '<div style="margin-bottom:10px;"><label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="tgl-host" type="checkbox"> 本域名停用</label></div>' +
-            '<div style="color:#9ca3af;">修改后自动刷新页面生效。仅修改页面读到的时区与语言，不改系统时间。</div>' +
+          '<div style="padding:14px;font-size:13px;line-height:1.5;">' +
+            '<div style="margin-bottom:8px;"><span style="color:#9d9da3;">当前伪装：</span><span id="cur-zone"></span></div>' +
+            '<div style="margin-bottom:8px;"><span style="color:#9d9da3;">伪装时间：</span><span id="clock" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:15px;"></span></div>' +
+            '<div style="margin-bottom:8px;"><span style="color:#9d9da3;">真实时区：</span><span id="real-tz"></span></div>' +
+            '<div style="margin-bottom:12px;"><span style="color:#9d9da3;">真实语言：</span><span id="real-lang"></span></div>' +
+            '<div style="border-top:1px solid #2e2e30;margin-bottom:12px;"></div>' +
+            '<div style="color:#9d9da3;font-size:11px;letter-spacing:1px;margin-bottom:8px;">预设时区</div>' +
+            '<div id="presets" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px;"></div>' +
+            '<div style="display:flex;gap:8px;margin-bottom:12px;"><input id="custom" type="text" placeholder="自定义 IANA，如 Australia/Sydney" style="flex:1;min-width:0;background:#101012;color:#f2f2f2;border:1px solid #3a3a3d;border-radius:8px;padding:9px 10px;font-size:13px;outline:none;"><button id="apply-custom" style="background:#3b82f6;color:#fff;border:none;border-radius:8px;padding:9px 14px;font-size:13px;font-weight:600;cursor:pointer;flex:none;">应用</button></div>' +
+            '<div style="border-top:1px solid #2e2e30;margin-bottom:4px;"></div>' +
+            '<div><label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;cursor:pointer;"><span>全局启用伪装</span><input id="tgl-enabled" type="checkbox" style="width:17px;height:17px;accent-color:#3b82f6;margin:0;flex:none;"></label></div>' +
+            '<div><label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;cursor:pointer;"><span>语言伪装（en-US）</span><input id="tgl-lang" type="checkbox" style="width:17px;height:17px;accent-color:#3b82f6;margin:0;flex:none;"></label></div>' +
+            '<div><label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;cursor:pointer;"><span>Worker 补丁</span><input id="tgl-worker" type="checkbox" style="width:17px;height:17px;accent-color:#3b82f6;margin:0;flex:none;"></label></div>' +
+            '<div style="margin-bottom:12px;"><label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;cursor:pointer;"><span>本域名停用</span><input id="tgl-host" type="checkbox" style="width:17px;height:17px;accent-color:#3b82f6;margin:0;flex:none;"></label></div>' +
+            '<div style="color:#9d9da3;font-size:12px;line-height:1.55;">修改后自动刷新页面生效。仅修改页面读到的时区与语言，不改系统时间；Worker 补丁让 Worker 里读到的时区也一致。</div>' +
           '</div>' +
         '</div>';
       document.body.appendChild(host);
@@ -604,9 +801,8 @@
         var b = document.createElement('button');
         b.textContent = p.label;
         b.setAttribute('data-zone', p.zone);
-        b.setAttribute('class', 'pbtn');
         b.title = p.zone + '（' + offsetLabel(p.zone) + '）';
-        b.style.cssText = 'background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:6px;padding:6px 0;font-size:12px;cursor:pointer;';
+        b.style.cssText = 'background:#2c2c2f;color:#f2f2f2;border:1px solid #3a3a3d;border-radius:8px;padding:9px 0;font-size:13px;cursor:pointer;';
         b.addEventListener('click', function () { setZone(p.zone); });
         presetsEl.appendChild(b);
       });
@@ -624,6 +820,7 @@
       });
       q('#tgl-enabled').addEventListener('change', toggleEnabled);
       q('#tgl-lang').addEventListener('change', toggleLang);
+      q('#tgl-worker').addEventListener('change', toggleWorkerPatch);
       q('#tgl-host').addEventListener('change', toggleHost);
 
       refreshPanelText();
@@ -635,6 +832,7 @@
     try {
       GM_registerMenuCommand('TZ 伪装：启用/停用（当前' + (getEnabled() ? '开' : '关') + '）', toggleEnabled);
       GM_registerMenuCommand('TZ 伪装：语言伪装开/关（当前' + (getLangEnabled() ? '开' : '关') + '）', toggleLang);
+      GM_registerMenuCommand('TZ 伪装：Worker 补丁开/关（当前' + (getWorkerPatch() ? '开' : '关') + '）', toggleWorkerPatch);
       GM_registerMenuCommand('TZ 伪装：本域名停用/启用（当前' + (isActiveFor(location.hostname || '') ? '启用' : '停用') + '）', toggleHost);
       GM_registerMenuCommand('TZ 伪装：显示/隐藏管理面板', togglePanel);
       PRESETS.forEach(function (p) {
@@ -654,7 +852,9 @@
   /* ================= 启动 ================= */
 
   /* 1.1.1 迁移：旧版的“–”会把悬浮按钮整个删掉且无处找回，
-     属于误触陷阱；新版第一次运行时一次性把它恢复回来 */
+     属于误触陷阱；新版第一次运行时一次性把它恢复回来。
+     uiVersion 故意仍留 1.1.1：1.2.0 没动悬浮按钮逻辑，不触发
+     第二次强制恢复，之前手动藏起按钮的用户不受影响 */
   try {
     if (GM_getValue('tzspoof.uiVersion', '') !== '1.1.1') {
       GM_setValue('tzspoof.showBadge', true);
